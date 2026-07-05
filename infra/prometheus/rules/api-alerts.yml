@@ -1,0 +1,42 @@
+groups:
+  - name: api-observability
+    rules:
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          service: api
+        annotations:
+          summary: "La API no responde"
+          description: "La API dejó de responder durante más de 1 minuto."
+
+      - alert: ApiAvailabilityBelowObjective
+        expr: avg_over_time(up{job="api"}[5m]) < 0.995
+        for: 2m
+        labels:
+          severity: warning
+          service: api
+        annotations:
+          summary: "Disponibilidad por debajo del objetivo"
+          description: "La disponibilidad promedio de la API en 5 minutos cayó por debajo de 99.5%."
+
+      - alert: ApiErrorRateHigh
+        expr: sum(rate(api_http_requests_total{job="api",status_code=~"5.."}[5m])) / clamp_min(sum(rate(api_http_requests_total{job="api"}[5m])), 0.000001) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: api
+        annotations:
+          summary: "Tasa de errores alta en la API"
+          description: "La tasa de respuestas 5xx superó 5% durante al menos 5 minutos."
+
+      - alert: ForecastLatencySLOBreach
+        expr: histogram_quantile(0.95, sum by (le) (rate(api_forecast_request_duration_seconds_bucket[5m]))) > 5
+        for: 5m
+        labels:
+          severity: warning
+          service: forecast
+        annotations:
+          summary: "Latencia alta en forecast"
+          description: "La latencia p95 del endpoint de forecast superó 5 segundos."

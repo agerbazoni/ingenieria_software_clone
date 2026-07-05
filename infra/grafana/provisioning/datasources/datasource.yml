@@ -1,0 +1,41 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true
+    jsonData:
+      httpMethod: POST
+      prometheusType: Prometheus
+      prometheusVersion: 3.11.1
+
+  - name: Warehouse
+    type: postgres
+    uid: warehouse
+    access: proxy
+    url: warehouse:5432
+    database: warehouse
+    user: warehouse
+    editable: true
+    secureJsonData:
+      password: ${WAREHOUSE_PASSWORD}
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1600
+
+  - name: Airflow Metadata
+    type: postgres
+    uid: airflow-metadata
+    access: proxy
+    url: airflow-postgres:5432
+    database: airflow
+    user: airflow
+    editable: true
+    secureJsonData:
+      password: ${AIRFLOW_DB_PASSWORD}
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1500

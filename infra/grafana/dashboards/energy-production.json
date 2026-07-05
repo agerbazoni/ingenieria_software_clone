@@ -1,0 +1,250 @@
+{
+  "uid": "energy-production",
+  "title": "Producción de Energía - Gold",
+  "tags": ["energy", "gold", "warehouse"],
+  "timezone": "browser",
+  "refresh": "",
+  "time": { "from": "2018-01-01T00:00:00.000Z", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "empresa",
+        "type": "query",
+        "datasource": { "type": "postgres", "uid": "warehouse" },
+        "query": "SELECT DISTINCT empresa FROM gold.dim_empresa WHERE empresa IS NOT NULL ORDER BY empresa",
+        "includeAll": true,
+        "multi": true,
+        "allValue": "",
+        "current": { "text": "All", "value": "$__all" },
+        "refresh": 1
+      },
+      {
+        "name": "provincia",
+        "type": "query",
+        "datasource": { "type": "postgres", "uid": "warehouse" },
+        "query": "SELECT DISTINCT provincia FROM gold.dim_ubicacion WHERE provincia IS NOT NULL ORDER BY provincia",
+        "includeAll": true,
+        "multi": true,
+        "allValue": "",
+        "current": { "text": "All", "value": "$__all" },
+        "refresh": 1
+      },
+      {
+        "name": "cuenca",
+        "type": "query",
+        "datasource": { "type": "postgres", "uid": "warehouse" },
+        "query": "SELECT DISTINCT cuenca FROM gold.dim_ubicacion WHERE cuenca IS NOT NULL ORDER BY cuenca",
+        "includeAll": true,
+        "multi": true,
+        "allValue": "",
+        "current": { "text": "All", "value": "$__all" },
+        "refresh": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Producción mensual (Petróleo, Gas, Agua)",
+      "type": "timeseries",
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "warehouse" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "pointSize": 5,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "prod_pet" },
+            "properties": [
+              { "id": "displayName", "value": "Petróleo (m³)" },
+              { "id": "color", "value": { "fixedColor": "#1f77b4", "mode": "fixed" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "prod_gas" },
+            "properties": [
+              { "id": "displayName", "value": "Gas (miles m³)" },
+              { "id": "color", "value": { "fixedColor": "#ff7f0e", "mode": "fixed" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "prod_agua" },
+            "properties": [
+              { "id": "displayName", "value": "Agua (m³)" },
+              { "id": "color", "value": { "fixedColor": "#2ca02c", "mode": "fixed" } }
+            ]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "warehouse" },
+          "rawSql": "SELECT\n  f.periodo AS time,\n  SUM(f.prod_pet) AS prod_pet,\n  SUM(f.prod_gas) AS prod_gas,\n  SUM(f.prod_agua) AS prod_agua\nFROM gold.fact_produccion f\nLEFT JOIN gold.dim_empresa e ON f.empresa_sk = e.empresa_sk\nLEFT JOIN gold.dim_ubicacion u ON f.ubicacion_sk = u.ubicacion_sk\nWHERE f.periodo BETWEEN $__timeFrom() AND $__timeTo()\n  AND ('${empresa:raw}' = '' OR e.empresa IN (${empresa:singlequote}))\n  AND ('${provincia:raw}' = '' OR u.provincia IN (${provincia:singlequote}))\n  AND ('${cuenca:raw}' = '' OR u.cuenca IN (${cuenca:singlequote}))\nGROUP BY f.periodo\nORDER BY f.periodo",
+          "format": "time_series",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Top 10 Empresas por Producción de Petróleo",
+      "type": "barchart",
+      "gridPos": { "h": 10, "w": 12, "x": 0, "y": 10 },
+      "datasource": { "type": "postgres", "uid": "warehouse" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisBorderShow": false,
+            "fillOpacity": 80,
+            "gradientMode": "none",
+            "showValue": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "total_pet" },
+            "properties": [
+              { "id": "displayName", "value": "Petróleo (m³)" },
+              { "id": "color", "value": { "fixedColor": "#1f77b4", "mode": "fixed" } }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "horizontal",
+        "xTickLabelRotation": 0,
+        "barWidth": 0.7
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "warehouse" },
+          "rawSql": "SELECT\n  e.empresa,\n  SUM(f.prod_pet) AS total_pet\nFROM gold.fact_produccion f\nJOIN gold.dim_empresa e ON f.empresa_sk = e.empresa_sk\nLEFT JOIN gold.dim_ubicacion u ON f.ubicacion_sk = u.ubicacion_sk\nWHERE f.periodo BETWEEN $__timeFrom() AND $__timeTo()\n  AND ('${provincia:raw}' = '' OR u.provincia IN (${provincia:singlequote}))\n  AND ('${cuenca:raw}' = '' OR u.cuenca IN (${cuenca:singlequote}))\nGROUP BY e.empresa\nORDER BY total_pet DESC\nLIMIT 10",
+          "format": "table",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Producción por Provincia",
+      "type": "barchart",
+      "gridPos": { "h": 10, "w": 12, "x": 12, "y": 10 },
+      "datasource": { "type": "postgres", "uid": "warehouse" },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "fillOpacity": 80,
+            "showValue": "auto"
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "total_pet" },
+            "properties": [
+              { "id": "displayName", "value": "Petróleo (m³)" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "total_gas" },
+            "properties": [
+              { "id": "displayName", "value": "Gas (miles m³)" }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "orientation": "horizontal",
+        "barWidth": 0.7,
+        "stacking": "none"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "warehouse" },
+          "rawSql": "SELECT\n  COALESCE(u.provincia, 'Sin provincia') AS provincia,\n  SUM(f.prod_pet) AS total_pet,\n  SUM(f.prod_gas) AS total_gas\nFROM gold.fact_produccion f\nLEFT JOIN gold.dim_ubicacion u ON f.ubicacion_sk = u.ubicacion_sk\nLEFT JOIN gold.dim_empresa e ON f.empresa_sk = e.empresa_sk\nWHERE f.periodo BETWEEN $__timeFrom() AND $__timeTo()\n  AND ('${empresa:raw}' = '' OR e.empresa IN (${empresa:singlequote}))\n  AND ('${cuenca:raw}' = '' OR u.cuenca IN (${cuenca:singlequote}))\nGROUP BY u.provincia\nORDER BY total_pet DESC",
+          "format": "table",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Calidad de Datos - Últimos Checks",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
+      "datasource": { "type": "postgres", "uid": "warehouse" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "passed" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  { "type": "value", "options": { "true": { "text": "OK", "color": "green" }, "false": { "text": "FAIL", "color": "red" } } }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": { "type": "color-text" }
+              }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "check_ts" },
+            "properties": [
+              { "id": "displayName", "value": "Fecha" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "dimension" },
+            "properties": [
+              { "id": "displayName", "value": "Dimensión" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "check_name" },
+            "properties": [
+              { "id": "displayName", "value": "Check" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "target_table" },
+            "properties": [
+              { "id": "displayName", "value": "Tabla" }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "rows_failed" },
+            "properties": [
+              { "id": "displayName", "value": "Filas fallidas" }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{ "displayName": "Fecha", "desc": true }]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "warehouse" },
+          "rawSql": "SELECT\n  check_ts,\n  dimension,\n  check_name,\n  target_table,\n  passed,\n  rows_failed\nFROM gold.data_quality_results\nWHERE check_ts::date = (\n  SELECT MAX(check_ts)::date FROM gold.data_quality_results\n)\nORDER BY dimension, check_name",
+          "format": "table",
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39
+}

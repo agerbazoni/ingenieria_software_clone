@@ -1,0 +1,376 @@
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: airflow.Dockerfile
+  image: ${AIRFLOW_IMAGE_NAME:-airflow-custom:2.9.1}
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "${AIRFLOW_DATABASE_URL:-postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:-airflow}@airflow-postgres/airflow}"
+    AIRFLOW__CORE__FERNET_KEY: "${AIRFLOW_FERNET_KEY:-}"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth"
+    AIRFLOW__WEBSERVER__SECRET_KEY: "${AIRFLOW_WEBSERVER_SECRET_KEY:-airflow-dev-secret-change-me}"
+    _PIP_ADDITIONAL_REQUIREMENTS: ""
+    PROJECT_DATA_DIR: /opt/airflow/project_data
+    WAREHOUSE_HOST: "${WAREHOUSE_HOST:-warehouse}"
+    WAREHOUSE_PORT: "${WAREHOUSE_PORT:-5432}"
+    WAREHOUSE_DB: "${WAREHOUSE_DB:-warehouse}"
+    WAREHOUSE_USER: "${WAREHOUSE_USER:-warehouse}"
+    WAREHOUSE_PASSWORD: "${WAREHOUSE_PASSWORD:-warehouse_dev}"
+    AWS_REGION: "${AWS_REGION:-us-east-2}"
+    SOURCE_S3_BUCKET: "${SOURCE_S3_BUCKET:-}"
+    WELLS_SOURCE_KEY: "${WELLS_SOURCE_KEY:-wells.json}"
+    FORECAST_SOURCE_KEY: "${FORECAST_SOURCE_KEY:-forecast.json}"
+    MLFLOW_TRACKING_URI: "http://mlflow:5000"
+  volumes:
+    - ../dags:/opt/airflow/dags
+    - ../data:/opt/airflow/project_data:ro
+    - airflow_logs:/opt/airflow/logs
+    - airflow_plugins:/opt/airflow/plugins
+  user: "${AIRFLOW_UID:-50000}:0"
+
+services:
+  warehouse:
+    image: postgres:16-alpine
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_USER: warehouse
+      POSTGRES_PASSWORD: "${WAREHOUSE_PASSWORD:-warehouse_dev}"
+      POSTGRES_DB: warehouse
+    volumes:
+      - warehouse_data:/var/lib/postgresql/data
+      - ./warehouse/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U warehouse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  api:
+    image: ${API_IMAGE:-api-local}
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      API_KEY: "${API_KEY:?API_KEY is required}"
+      WAREHOUSE_HOST: "${WAREHOUSE_HOST:-warehouse}"
+      WAREHOUSE_PORT: "${WAREHOUSE_PORT:-5432}"
+      WAREHOUSE_DB: "${WAREHOUSE_DB:-warehouse}"
+      WAREHOUSE_USER: "${WAREHOUSE_USER:-warehouse}"
+      WAREHOUSE_PASSWORD: "${WAREHOUSE_PASSWORD:-warehouse_dev}"
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --app-dir src
+    depends_on:
+      warehouse:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  prometheus:
+    image: prom/prometheus:v3.11.1
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      - api
+      - alertmanager
+
+  grafana:
+    image: grafana/grafana:12.4.2
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      WAREHOUSE_PASSWORD: "${WAREHOUSE_PASSWORD:-warehouse_dev}"
+      AIRFLOW_DB_PASSWORD: "${AIRFLOW_DB_PASSWORD:-airflow}"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    ports:
+      - "9093:9093"
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    depends_on:
+      - alert-receiver
+
+  alert-receiver:
+    image: python:3.11-slim
+    working_dir: /srv
+    command: ["python", "/srv/receiver.py"]
+    ports:
+      - "8085:8085"
+    volumes:
+      - ./alert_receiver/receiver.py:/srv/receiver.py:ro
+      - alert_receiver_data:/data
+
+  airflow-postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: "${AIRFLOW_DB_PASSWORD:-airflow}"
+      POSTGRES_DB: airflow
+      POSTGRES_INITDB_ARGS: "-U airflow"
+    volumes:
+      - airflow_postgres_data:/var/lib/postgresql/data
+      - ./postgres/init-mlflow-db.sql:/docker-entrypoint-initdb.d/01-init-mlflow-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.18.0
+    ports:
+      - "5000:5000"
+    environment:
+      MLFLOW_BACKEND_STORE_URI: "sqlite:////mlflow/data/mlflow.db"
+      MLFLOW_DEFAULT_ARTIFACT_ROOT: "/mlflow/artifacts"
+      MLFLOW_TRACKING_URI: "http://mlflow:5000"
+    volumes:
+      - mlflow_data:/mlflow/data
+      - mlflow_artifacts:/mlflow/artifacts
+    command: "mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/data/mlflow.db --default-artifact-root /mlflow/artifacts"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 15s
+      timeout: 10s
+      retries: 8
+      start_period: 30s
+    restart: unless-stopped
+
+  airflow-init:
+    <<: *airflow-common
+    user: "0:0"
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        set -euo pipefail
+        mkdir -p /opt/airflow/logs /opt/airflow/plugins
+        chmod 777 /opt/airflow/logs /opt/airflow/plugins
+        airflow db migrate
+        airflow users create \
+          --username "$${AIRFLOW_ADMIN_USER:-admin}" \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email "$${AIRFLOW_ADMIN_EMAIL:-admin@example.com}" \
+          --password "$${AIRFLOW_ADMIN_PASSWORD:-admin}" \
+          || airflow users list | grep -q "$${AIRFLOW_ADMIN_USER:-admin}"
+        echo "Airflow initialized successfully"
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW_ADMIN_USER: "${AIRFLOW_ADMIN_USER:-admin}"
+      AIRFLOW_ADMIN_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:-admin}"
+      AIRFLOW_ADMIN_EMAIL: "${AIRFLOW_ADMIN_EMAIL:-admin@example.com}"
+    depends_on:
+      airflow-postgres:
+        condition: service_healthy
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    user: "0:0"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    user: "0:0"
+    restart: unless-stopped
+    mem_limit: 4g
+    memswap_limit: 4g
+    environment:
+      <<: *airflow-common-env
+      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+      AIRFLOW__CORE__DAGBAG_IMPORT_TIMEOUT: "120"
+      AIRFLOW__CORE__MIN_SERIALIZED_DAG_UPDATE_INTERVAL: "30"
+      AIRFLOW__SCHEDULER__SCHEDULER_HEALTH_CHECK_THRESHOLD: "120"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "airflow",
+          "jobs",
+          "check",
+          "--job-type",
+          "SchedulerJob",
+          "--hostname",
+          "$${HOSTNAME}",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ── OpenMetadata ─────────────────────────────────────────────────
+  openmetadata-mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: "${OM_MYSQL_ROOT_PASSWORD:-openmetadata}"
+      MYSQL_DATABASE: openmetadata_db
+      MYSQL_USER: openmetadata
+      MYSQL_PASSWORD: "${OM_MYSQL_PASSWORD:-openmetadata}"
+    volumes:
+      - om_mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  openmetadata-elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.10.2
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms256m -Xmx256m"
+    volumes:
+      - om_es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\\|yellow\"'"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  openmetadata-init:
+    image: docker.getcollate.io/openmetadata/server:1.4.8
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        ./bootstrap/bootstrap_storage.sh migrate-all
+        echo "OpenMetadata DB migration complete"
+    environment: &om-server-env
+      OPENMETADATA_CLUSTER_NAME: "energy-pipeline"
+      DB_DRIVER_CLASS: "com.mysql.cj.jdbc.Driver"
+      DB_SCHEME: "mysql"
+      DB_HOST: "openmetadata-mysql"
+      DB_PORT: "3306"
+      DB_USER: "openmetadata"
+      DB_USER_PASSWORD: "${OM_MYSQL_PASSWORD:-openmetadata}"
+      OM_DATABASE: "openmetadata_db"
+      SEARCH_TYPE: "elasticsearch"
+      ELASTICSEARCH_HOST: "openmetadata-elasticsearch"
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_SCHEME: "http"
+    depends_on:
+      openmetadata-mysql:
+        condition: service_healthy
+      openmetadata-elasticsearch:
+        condition: service_healthy
+
+  openmetadata-server:
+    image: docker.getcollate.io/openmetadata/server:1.4.8
+    ports:
+      - "8585:8585"
+    environment:
+      <<: *om-server-env
+      SERVER_HOST_API_URL: "http://openmetadata-server:8585/api"
+      AUTHENTICATION_PROVIDER: "basic"
+      AUTHENTICATION_PUBLIC_KEYS: '["file:///openmetadata/conf/public_key.der"]'
+      AUTHORIZER_ENABLE_SECURE_SOCKET: "false"
+    depends_on:
+      openmetadata-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:8585/api/v1/system/version || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+
+  openmetadata-catalog:
+    image: python:3.11-slim
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        python /scripts/ingest_warehouse.py
+        python /scripts/ingest_lineage.py
+        echo "Catalog and lineage ready"
+    environment:
+      OM_HOST: "http://openmetadata-server:8585"
+      WAREHOUSE_HOST: "warehouse"
+      WAREHOUSE_PORT: "5432"
+    volumes:
+      - ./openmetadata:/scripts:ro
+    depends_on:
+      openmetadata-server:
+        condition: service_healthy
+
+  openmetadata-ingestion:
+    image: docker.getcollate.io/openmetadata/ingestion:1.4.8
+    ports:
+      - "8586:8080"
+    environment:
+      AIRFLOW_HOST: "http://airflow-webserver:8080"
+      AIRFLOW_USERNAME: "${AIRFLOW_ADMIN_USER:-admin}"
+      AIRFLOW_PASSWORD: "${AIRFLOW_ADMIN_PASSWORD:-admin}"
+      OPENMETADATA_SERVER_HOST: "http://openmetadata-server:8585"
+    depends_on:
+      openmetadata-server:
+        condition: service_healthy
+
+volumes:
+  alert_receiver_data:
+  airflow_logs:
+  airflow_plugins:
+  airflow_postgres_data:
+  alertmanager_data:
+  grafana_data:
+  prometheus_data:
+  warehouse_data:
+  om_mysql_data:
+  om_es_data:
+  mlflow_data:
+  mlflow_artifacts:

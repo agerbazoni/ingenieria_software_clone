@@ -1,0 +1,8 @@
+[
+  {"id_well": "POZO-001", "available_from": "2005-01-01"},
+  {"id_well": "POZO-002", "available_from": "2010-06-15"},
+  {"id_well": "POZO-003", "available_from": "2018-03-10"},
+  {"id_well": "POZO-004", "available_from": "1995-07-20"},
+  {"id_well": "POZO-005", "available_from": "1998-11-05"},
+  {"id_well": "POZO-006", "available_from": "1997-11-05"}
+]

@@ -1,0 +1,359 @@
+name: Deploy to EC2
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  ECR_REPOSITORY: api
+  EC2_INSTANCE_TAG: api
+  APP_DIR: /home/ec2-user/app
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.build.outputs.image_tag }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (via OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, Tag, and Push Docker Image
+        id: build
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -f infra/Dockerfile -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          echo "image_tag=$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    steps:
+      - name: Configure AWS Credentials (via OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR (to get registry URI)
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Send Deployment Command to EC2 via SSM
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          API_KEY: ${{ secrets.API_KEY }}
+          WAREHOUSE_PASSWORD: ${{ secrets.WAREHOUSE_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          IMAGE_URI="$ECR_REGISTRY/${{ env.ECR_REPOSITORY }}:${{ needs.build-and-push.outputs.image_tag }}"
+          APP_DIR="${{ env.APP_DIR }}"
+          AWS_REGION="${{ env.AWS_REGION }}"
+
+          DEPLOY_SCRIPT_B64=$(base64 -w 0 <<'DEPLOY_SCRIPT'
+          #!/bin/bash
+          set -Eeuo pipefail
+
+          IMAGE_URI="$(printf '%s' "$IMAGE_URI_B64" | base64 -d)"
+          API_KEY="$(printf '%s' "$API_KEY_B64" | base64 -d)"
+          APP_DIR="$(printf '%s' "$APP_DIR_B64" | base64 -d)"
+          COMPOSE_PROJECT="plataforma-predictiva"
+          INFRA_DIR="$APP_DIR/infra"
+          PREVIOUS_INFRA_DIR="$APP_DIR/infra.previous"
+          NEXT_INFRA_DIR="$APP_DIR/infra.next"
+          ENV_FILE="$INFRA_DIR/.env"
+          PREV_IMAGE="$(cat "$APP_DIR/.prev_image" 2>/dev/null || true)"
+          LEGACY_IMAGE="$(docker inspect -f '{{.Config.Image}}' plataforma-predictiva 2>/dev/null || true)"
+          CANARY_NAME="plataforma-predictiva-canary"
+          CANARY_PORT="18080"
+
+          if [ -z "$PREV_IMAGE" ] && [ -n "$LEGACY_IMAGE" ]; then
+            PREV_IMAGE="$LEGACY_IMAGE"
+          fi
+
+          log() {
+            echo ">>> $*"
+          }
+
+          compose() {
+            cd "$INFRA_DIR"
+            docker-compose -p "$COMPOSE_PROJECT" "$@"
+          }
+
+          cleanup_canary() {
+            docker rm -f "$CANARY_NAME" >/dev/null 2>&1 || true
+          }
+
+          wait_for_url() {
+            local name="$1"
+            local url="$2"
+            local attempts="${3:-18}"
+            local delay="${4:-5}"
+
+            for i in $(seq 1 "$attempts"); do
+              if curl -fs "$url" >/dev/null 2>&1; then
+                log "$name OK"
+                return 0
+              fi
+              echo "    $name no responde todavia ($i/$attempts)"
+              sleep "$delay"
+            done
+
+            echo "ERROR: $name no paso healthcheck en $url"
+            return 1
+          }
+
+          restore_previous_infra() {
+            if [ -d "$PREVIOUS_INFRA_DIR" ]; then
+              rm -rf "$INFRA_DIR"
+              mv "$PREVIOUS_INFRA_DIR" "$INFRA_DIR"
+            fi
+          }
+
+          rollback() {
+            trap - ERR
+            set +e
+            cleanup_canary
+
+            echo "--- docker compose ps ---"
+            if [ -d "$INFRA_DIR" ]; then
+              compose ps || true
+              echo "--- docker compose logs ---"
+              compose logs --tail=120 || true
+            fi
+
+            if [ -z "$PREV_IMAGE" ]; then
+              echo ">>> No hay imagen previa registrada para rollback"
+              exit 1
+            fi
+
+            log "Rollback a $PREV_IMAGE"
+            restore_previous_infra
+
+            if [ -d "$INFRA_DIR" ]; then
+              printf "API_KEY=%s\nAPI_IMAGE=%s\n" "$API_KEY" "$PREV_IMAGE" > "$ENV_FILE"
+              docker rm -f plataforma-predictiva >/dev/null 2>&1 || true
+              compose up -d --remove-orphans
+              wait_for_url "api rollback" "http://localhost:8000/health" 12 5 || true
+            else
+              docker rm -f plataforma-predictiva >/dev/null 2>&1 || true
+              docker run -d \
+                --name plataforma-predictiva \
+                --restart unless-stopped \
+                -p 8000:8000 \
+                -e API_KEY="$API_KEY" \
+                "$PREV_IMAGE"
+              wait_for_url "api rollback legacy" "http://localhost:8000/health" 12 5 || true
+            fi
+
+            echo ">>> Rollback finalizado"
+            exit 1
+          }
+
+          trap rollback ERR
+
+          mkdir -p "$APP_DIR"
+
+          log "Canary de imagen $IMAGE_URI"
+          cleanup_canary
+          docker run -d \
+            --name "$CANARY_NAME" \
+            -e API_KEY="$API_KEY" \
+            -p "$CANARY_PORT:8000" \
+            "$IMAGE_URI"
+          wait_for_url "api canary" "http://localhost:$CANARY_PORT/health" 12 5
+          cleanup_canary
+
+          log "Extrayendo infra, dags y data desde la imagen"
+          rm -rf "$NEXT_INFRA_DIR"
+          TEMP_CONTAINER="$(docker create "$IMAGE_URI")"
+          docker cp "$TEMP_CONTAINER:/app/infra" "$NEXT_INFRA_DIR"
+          docker cp "$TEMP_CONTAINER:/app/dags" "$APP_DIR/dags"
+          docker cp "$TEMP_CONTAINER:/app/data" "$APP_DIR/data"
+          docker rm "$TEMP_CONTAINER" >/dev/null
+
+          rm -rf "$PREVIOUS_INFRA_DIR"
+          if [ -d "$INFRA_DIR" ]; then
+            mv "$INFRA_DIR" "$PREVIOUS_INFRA_DIR"
+          fi
+          mv "$NEXT_INFRA_DIR" "$INFRA_DIR"
+
+          WAREHOUSE_PASSWORD="$(printf '%s' "$WAREHOUSE_PASSWORD_B64" | base64 -d)"
+          printf "API_KEY=%s\nAPI_IMAGE=%s\nWAREHOUSE_PASSWORD=%s\n" "$API_KEY" "$IMAGE_URI" "$WAREHOUSE_PASSWORD" > "$ENV_FILE"
+
+          log "Construyendo imagen Airflow custom"
+          docker build -f "$INFRA_DIR/airflow.Dockerfile" -t airflow-custom:2.9.1 "$INFRA_DIR"
+
+          log "Levantando stack completo"
+          docker rm -f plataforma-predictiva >/dev/null 2>&1 || true
+          compose up -d --remove-orphans
+
+          log "Verificando servicios locales"
+          wait_for_url "api" "http://localhost:8000/health" 18 5
+          wait_for_url "prometheus" "http://localhost:9090/-/ready" 18 5
+          wait_for_url "grafana" "http://localhost:3000/api/health" 18 5
+          wait_for_url "alertmanager" "http://localhost:9093/-/ready" 18 5
+          wait_for_url "alert-receiver" "http://localhost:8085/health" 18 5
+
+          log "Verificando warehouse PostgreSQL"
+          for i in $(seq 1 18); do
+            if docker exec $(docker ps -qf "name=warehouse") pg_isready -U warehouse >/dev/null 2>&1; then
+              log "warehouse OK"
+              break
+            fi
+            echo "    warehouse no responde todavia ($i/18)"
+            sleep 5
+          done
+
+          echo "$IMAGE_URI" > "$APP_DIR/.prev_image"
+          rm -rf "$PREVIOUS_INFRA_DIR"
+
+          log "Deploy exitoso: $IMAGE_URI"
+          DEPLOY_SCRIPT
+          )
+
+          IMAGE_URI_B64="$(printf '%s' "$IMAGE_URI" | base64 -w 0)"
+          API_KEY_B64="$(printf '%s' "$API_KEY" | base64 -w 0)"
+          APP_DIR_B64="$(printf '%s' "$APP_DIR" | base64 -w 0)"
+          WAREHOUSE_PASSWORD_B64="$(printf '%s' "${WAREHOUSE_PASSWORD:-warehouse_prod}" | base64 -w 0)"
+
+          export AWS_REGION ECR_REGISTRY IMAGE_URI
+          export DEPLOY_SCRIPT_B64 IMAGE_URI_B64 API_KEY_B64 APP_DIR_B64 WAREHOUSE_PASSWORD_B64
+
+          COMMANDS_JSON=$(python3 - <<'PY'
+          import json
+          import os
+
+          compose_install = r'''
+          set -e
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            x86_64|amd64) COMPOSE_ARCH="x86_64" ;;
+            aarch64|arm64) COMPOSE_ARCH="aarch64" ;;
+            *) echo "Arquitectura no soportada para docker-compose: $ARCH"; exit 1 ;;
+          esac
+          sudo curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${COMPOSE_ARCH}" -o /usr/local/bin/docker-compose
+          sudo chmod +x /usr/local/bin/docker-compose
+          docker-compose version
+          '''
+
+          ecr_credential_helper = r'''
+          set -e
+          sudo yum install amazon-ecr-credential-helper -y 2>/dev/null || true
+          sudo mkdir -p /root/.docker
+          echo '{"credsStore":"ecr-login"}' | sudo tee /root/.docker/config.json > /dev/null
+          '''
+
+          commands = [
+              "sudo yum install docker -y || true",
+              "sudo systemctl enable docker && sudo systemctl start docker",
+              compose_install,
+              ecr_credential_helper,
+              f"sudo docker pull {os.environ['IMAGE_URI']}",
+              f"printf '%s' '{os.environ['DEPLOY_SCRIPT_B64']}' | base64 -d > /tmp/deploy-stack.sh",
+              "chmod +x /tmp/deploy-stack.sh",
+              (
+                  "sudo env "
+                  f"IMAGE_URI_B64='{os.environ['IMAGE_URI_B64']}' "
+                  f"API_KEY_B64='{os.environ['API_KEY_B64']}' "
+                  f"APP_DIR_B64='{os.environ['APP_DIR_B64']}' "
+                  f"WAREHOUSE_PASSWORD_B64='{os.environ['WAREHOUSE_PASSWORD_B64']}' "
+                  "/tmp/deploy-stack.sh"
+              ),
+          ]
+
+          print(json.dumps({"commands": commands}))
+          PY
+          )
+
+          echo "Enviando comando de despliegue a la EC2..."
+          COMMAND_ID=$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --document-name "AWS-RunShellScript" \
+            --targets "Key=tag:Name,Values=${{ env.EC2_INSTANCE_TAG }}" \
+            --parameters "$COMMANDS_JSON" \
+            --timeout-seconds 1200 \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "Command ID: $COMMAND_ID"
+
+          INSTANCE_ID="None"
+          for i in $(seq 1 12); do
+            sleep 5
+            INSTANCE_ID=$(aws ssm list-command-invocations \
+              --command-id "$COMMAND_ID" \
+              --region "$AWS_REGION" \
+              --query "CommandInvocations[0].InstanceId" \
+              --output text)
+            if [ "$INSTANCE_ID" != "None" ] && [ -n "$INSTANCE_ID" ]; then
+              break
+            fi
+            echo "Esperando invocacion SSM... intento $i/12"
+          done
+
+          echo "Instance ID: $INSTANCE_ID"
+
+          if [ "$INSTANCE_ID" = "None" ] || [ -z "$INSTANCE_ID" ]; then
+            echo "No se encontro ninguna instancia EC2 con el tag Name=${{ env.EC2_INSTANCE_TAG }}"
+            exit 1
+          fi
+
+          echo "Esperando a que el deploy termine (hasta 15 min)..."
+          for i in $(seq 1 60); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$INSTANCE_ID" \
+              --region "$AWS_REGION" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+            if [ "$STATUS" != "InProgress" ] && [ "$STATUS" != "Pending" ]; then
+              break
+            fi
+            echo "  Deploy en progreso... ($i/60, status: $STATUS)"
+            sleep 15
+          done
+
+
+          echo "Deployment status: $STATUS"
+
+          echo "--- stdout ---"
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$INSTANCE_ID" \
+            --region "$AWS_REGION" \
+            --query "StandardOutputContent" \
+            --output text || true
+
+          echo "--- stderr ---"
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$INSTANCE_ID" \
+            --region "$AWS_REGION" \
+            --query "StandardErrorContent" \
+            --output text || true
+
+          if [ "$STATUS" != "Success" ]; then
+            echo "Deploy fallo con status: $STATUS"
+            exit 1
+          fi

@@ -1,0 +1,189 @@
+{
+  "uid": "pipeline-admin",
+  "title": "Pipeline Admin - Estado de DAGs",
+  "tags": ["pipeline", "airflow", "admin"],
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": { "from": "now-30d", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Última ejecución de cada DAG",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 0 },
+      "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "state" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "success": { "text": "SUCCESS", "color": "green" },
+                      "failed": { "text": "FAILED", "color": "red" },
+                      "running": { "text": "RUNNING", "color": "yellow" }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "dag_id" },
+            "properties": [{ "id": "displayName", "value": "DAG" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "state" },
+            "properties": [{ "id": "displayName", "value": "Estado" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "execution_date" },
+            "properties": [{ "id": "displayName", "value": "Fecha ejecución" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "start_date" },
+            "properties": [{ "id": "displayName", "value": "Inicio" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "end_date" },
+            "properties": [{ "id": "displayName", "value": "Fin" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "duration_min" },
+            "properties": [{ "id": "displayName", "value": "Duración (min)" }]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{ "displayName": "Inicio", "desc": true }]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+          "rawSql": "SELECT DISTINCT ON (dag_id)\n  dag_id,\n  state,\n  execution_date,\n  start_date,\n  end_date,\n  ROUND(EXTRACT(EPOCH FROM (end_date - start_date)) / 60.0, 1) AS duration_min\nFROM dag_run\nWHERE dag_id IN (\n  'energy_pipeline',\n  'energy_production_bronze',\n  'energy_silver',\n  'energy_gold',\n  'energy_quality_silver',\n  'energy_quality_gold'\n)\nORDER BY dag_id, execution_date DESC",
+          "format": "table",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Historial de ejecuciones del Pipeline",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 8 },
+      "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 80,
+            "lineWidth": 1,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+          "rawSql": "SELECT\n  start_date AS time,\n  ROUND(EXTRACT(EPOCH FROM (end_date - start_date)) / 60.0, 1) AS duration_min\nFROM dag_run\nWHERE dag_id = 'energy_pipeline'\n  AND state = 'success'\n  AND start_date BETWEEN $__timeFrom() AND $__timeTo()\nORDER BY start_date",
+          "format": "time_series",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Ejecuciones fallidas (últimos 30 días)",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "dag_id" },
+            "properties": [{ "id": "displayName", "value": "DAG" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "execution_date" },
+            "properties": [{ "id": "displayName", "value": "Fecha ejecución" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "start_date" },
+            "properties": [{ "id": "displayName", "value": "Inicio" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "end_date" },
+            "properties": [{ "id": "displayName", "value": "Fin" }]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{ "displayName": "Inicio", "desc": true }]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+          "rawSql": "SELECT\n  dag_id,\n  execution_date,\n  start_date,\n  end_date\nFROM dag_run\nWHERE state = 'failed'\n  AND dag_id IN (\n    'energy_pipeline',\n    'energy_production_bronze',\n    'energy_silver',\n    'energy_gold',\n    'energy_quality_silver',\n    'energy_quality_gold'\n  )\n  AND start_date >= now() - interval '30 days'\nORDER BY start_date DESC",
+          "format": "table",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Tasks fallidas (últimos 30 días)",
+      "type": "table",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "dag_id" },
+            "properties": [{ "id": "displayName", "value": "DAG" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "task_id" },
+            "properties": [{ "id": "displayName", "value": "Task" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "start_date" },
+            "properties": [{ "id": "displayName", "value": "Inicio" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "end_date" },
+            "properties": [{ "id": "displayName", "value": "Fin" }]
+          },
+          {
+            "matcher": { "id": "byName", "options": "duration_sec" },
+            "properties": [{ "id": "displayName", "value": "Duración (seg)" }]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [{ "displayName": "Inicio", "desc": true }]
+      },
+      "targets": [
+        {
+          "datasource": { "type": "postgres", "uid": "airflow-metadata" },
+          "rawSql": "SELECT\n  dag_id,\n  task_id,\n  start_date,\n  end_date,\n  ROUND(EXTRACT(EPOCH FROM (end_date - start_date)), 0) AS duration_sec\nFROM task_instance\nWHERE state = 'failed'\n  AND dag_id IN (\n    'energy_pipeline',\n    'energy_production_bronze',\n    'energy_silver',\n    'energy_gold',\n    'energy_quality_silver',\n    'energy_quality_gold'\n  )\n  AND start_date >= now() - interval '30 days'\nORDER BY start_date DESC\nLIMIT 50",
+          "format": "table",
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "schemaVersion": 39
+}

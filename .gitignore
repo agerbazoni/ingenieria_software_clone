@@ -1,0 +1,17 @@
+# Local secrets and environment overrides
+.env
+infra/.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# Airflow local runtime artifacts
+logs/
+plugins/
+
+# Local reference material, not part of the repo deliverable
+Adenda T*cnica Fase 2_ Integraci*n de Datos.pdf
+clases-ing-soft-feature-airflow/
